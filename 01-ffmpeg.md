@@ -54,6 +54,45 @@ avcodec_find_decoder() は最初に見つかったものを返します。つま
   本体コーデックと別形で、漏れやすい箇所です。configure 後の有効デコーダ
   一覧で必ず確認してください。
 
+## シーク修正 (nvmpi3 で追加したパッチ)
+
+このフォークの nvmpi デコーダ (libavcodec/nvmpi_dec.c) には、シーク時に
+呼ばれる flush が実装されていません。そのため Kodi でシークすると、
+デコーダ内部に残っていたシーク前のフレームが「シーク前の時刻」のまま
+出力され、Kodi 側の時計と合わずに再生が止まります。待ち時間はシーク幅に
+比例して伸びます (実測では約 550 秒のシークで音声 sync error が約 568 秒)。
+
+libnvmpi には flush / reset の API が無いため、flush ではデコーダを
+いったん閉じて作り直すことで、内部に残ったパケット・フレーム・時刻を
+捨てます。nvmpi_dec.c に以下を追加し、AVCodec の .flush に登録します。
+
+```c
+static void nvmpi_flush(AVCodecContext *avctx){
+
+	nvmpiDecodeContext *nvmpi_context = avctx->priv_data;
+	nvCodingType codectype = nvmpi_get_codingtype(avctx);
+
+	if(nvmpi_context->ctx){
+		nvmpi_decoder_close(nvmpi_context->ctx);
+		nvmpi_context->ctx=NULL;
+	}
+
+	nvmpi_context->eos_reached=0;
+
+	if(codectype != NV_VIDEO_CodingUnused){
+		nvmpi_context->ctx=nvmpi_create_decoder(codectype,NV_PIX_YUV420);
+		if(!nvmpi_context->ctx)
+			av_log(avctx, AV_LOG_ERROR, "Failed to recreate decoder in flush.\n");
+	}
+}
+```
+
+確認方法: デコード中に avformat_seek_file + avcodec_flush_buffers を
+行うと、修正前はシーク後の最初のフレームの pts がシーク前の続き
+(例: 600 秒へシークして 1.0 秒) になりますが、修正後は最初のフレーム
+からシーク先の時刻 (例: 596.3 秒) になります。H.264 / HEVC /
+HEVC Main10 / 4K で確認済みです。
+
 ## 弱点テスト (ビルド直後に必ず確認)
 
 1. `ffmpeg -decoders` で、h264 / hevc / mpeg2video / mpeg4 / vp8 / vp9 の
